@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f6f7f9">
+<title>UV-Warnuhr</title>
+<style>
+  :root { --text:#1d2330; --grau:#6b7280; --linie:#e3e6ea; --blau:#1f5fbf; --hell:#f6f7f9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--hell); color: var(--text); }
+  main { max-width: 520px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 4px 0 12px; }
+  .karte { background:#fff; border:1px solid var(--linie); border-radius:12px; padding:14px; margin-bottom:12px; }
+  button { font: inherit; font-size:16px; border:0; border-radius:10px; padding:13px 14px; width:100%;
+           background: var(--blau); color:#fff; margin-top:8px; }
+  button.zweit { background:#fff; color: var(--blau); border:1px solid var(--blau); }
+  button.leise { background:#fff; color: var(--grau); border:1px solid var(--linie); }
+  button:disabled { opacity:.45; }
+  .zeile { display:flex; gap:8px; }
+  .zeile > * { flex:1; }
+  #status { font-size:14px; color: var(--grau); margin-top:8px; min-height:1.2em; }
+  .werte { display:grid; grid-template-columns: 1fr 1fr; gap:10px; }
+  .wert b { display:block; font-size:30px; line-height:1.1; }
+  .wert span { font-size:13px; color: var(--grau); }
+  .balken { height:10px; background: var(--linie); border-radius:5px; margin-top:6px; overflow:hidden; }
+  .balken div { height:100%; width:0; background: var(--blau); }
+  select { font: inherit; font-size:16px; width:100%; padding:10px; border-radius:10px; border:1px solid var(--linie); background:#fff; }
+  label { font-size:13px; color: var(--grau); display:block; margin:10px 0 4px; }
+  table { width:100%; border-collapse: collapse; font-size:14px; }
+  th { text-align:left; font-weight:600; color: var(--grau); font-size:12px; padding:6px 4px; border-bottom:1px solid var(--linie); }
+  td { padding:6px 4px; border-bottom:1px solid var(--linie); font-variant-numeric: tabular-nums; }
+  td.z { text-align:right; }
+  tr.tag td { background: var(--hell); font-weight:600; padding-top:10px; }
+  .hinweis { font-size:13px; color: var(--grau); }
+  .fehler { color:#a33; }
+</style>
+</head>
+<body>
+<main>
+  <h1>UV-Warnuhr</h1>
+
+  <div class="karte">
+    <button id="btnVerbinden">Mit der Uhr verbinden</button>
+    <div id="status">Nicht verbunden</div>
+    <div id="keinBt" class="hinweis fehler" hidden>
+      Dieser Browser kann kein Bluetooth. Android: Chrome verwenden. iPhone: App „Bluefy“ verwenden.
+    </div>
+  </div>
+
+  <div class="karte" id="live" hidden>
+    <div class="werte">
+      <div class="wert"><span>UV-Index</span><b id="uvi">–</b></div>
+      <div class="wert"><span>Dosis (Sonnenbrand-Grenze)</span><b id="dosis">–</b>
+        <div class="balken"><div id="balken"></div></div></div>
+    </div>
+    <label for="typ">Hauttyp</label>
+    <select id="typ">
+      <option value="0">I – sehr hell, immer Sonnenbrand</option>
+      <option value="1">II – hell, oft Sonnenbrand</option>
+      <option value="2">III – mittel, selten Sonnenbrand</option>
+      <option value="3">IV – braun, kaum Sonnenbrand</option>
+    </select>
+    <p class="hinweis" id="info"></p>
+    <button id="btnHolen">Messwerte holen</button>
+    <div class="zeile">
+      <button class="leise" id="btnReset">Dosis auf 0</button>
+      <button class="leise" id="btnLoeschen">Uhr-Speicher leeren</button>
+    </div>
+  </div>
+
+  <div class="karte">
+    <div class="zeile" style="align-items:center">
+      <div><b>Messwerte</b><div class="hinweis" id="listeInfo">Noch keine Daten</div></div>
+      <div><button class="zweit" id="btnCsv" disabled style="margin:0">Als CSV (Excel)</button></div>
+    </div>
+    <table>
+      <thead><tr><th>Uhrzeit</th><th class="z">UV Ø</th><th class="z">UV max</th><th class="z">Dosis</th></tr></thead>
+      <tbody id="liste"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+const DIENST = "4a5c0001-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+const LIVE   = "4a5c0002-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+const BEFEHL = "4a5c0003-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+const DATEN  = "4a5c0004-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+const TYPEN = ["I", "II", "III", "IV"];
+
+const $ = id => document.getElementById(id);
+let geraet = null, chBefehl = null;
+let empfang = null;            // { erwartet, werte: [] } während "Messwerte holen"
+let messwerte = laden();
+
+// ---------- Datensätze (16 Byte, wie im ESP32-Programm)
+function datensaetzeLesen(dv, ziel) {
+  for (let o = 0; o + 16 <= dv.byteLength; o += 16) {
+    ziel.push({
+      zeit: dv.getUint32(o, true), sitzung: dv.getUint16(o + 4, true), minute: dv.getUint16(o + 6, true),
+      uvi: dv.getUint16(o + 8, true) / 100, uviMax: dv.getUint16(o + 10, true) / 100,
+      dosis: dv.getUint16(o + 12, true) / 10, typ: dv.getUint8(o + 14), anzahl: dv.getUint8(o + 15)
+    });
+  }
+}
+
+// Minuten ohne Uhrzeit (Handy war beim Messen nicht verbunden): aus einer anderen
+// Minute derselben Sitzung mit bekannter Uhrzeit nachrechnen.
+function zeitenErgaenzen(liste) {
+  const bezug = {};
+  for (const m of liste) if (m.zeit && !(m.sitzung in bezug)) bezug[m.sitzung] = m;
+  for (const m of liste) {
+    const b = bezug[m.sitzung];
+    m.t = m.zeit ? m.zeit : (b ? b.zeit + (m.minute - b.minute) * 60 : 0);
+  }
+  return liste;
+}
+
+// ---------- Bluetooth
+async function verbinden() {
+  try {
+    status("Uhr suchen …");
+    geraet = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "UV-Warnuhr" }], optionalServices: [DIENST] });
+    geraet.addEventListener("gattserverdisconnected", getrennt);
+    status("Verbinden …");
+    const server = await geraet.gatt.connect();
+    const dienst = await server.getPrimaryService(DIENST);
+    chBefehl = await dienst.getCharacteristic(BEFEHL);
+    const chLive = await dienst.getCharacteristic(LIVE);
+    const chDaten = await dienst.getCharacteristic(DATEN);
+    chLive.addEventListener("characteristicvaluechanged", e => liveAnzeigen(e.target.value));
+    await chLive.startNotifications();
+    chDaten.addEventListener("characteristicvaluechanged", e => datenEmpfangen(e.target.value));
+    await chDaten.startNotifications();
+    await senden("T" + Math.floor(Date.now() / 1000));   // Uhrzeit an die Uhr
+    liveAnzeigen(await chLive.readValue());
+    $("live").hidden = false;
+    $("btnVerbinden").textContent = "Trennen";
+    status("Verbunden");
+  } catch (e) {
+    if (e.name !== "NotFoundError") status("Fehler: " + e.message, true);
+    else status("Nicht verbunden");
+  }
+}
+
+function getrennt() {
+  chBefehl = null;
+  empfang = null;
+  $("live").hidden = true;
+  $("btnVerbinden").textContent = "Mit der Uhr verbinden";
+  $("btnHolen").disabled = false;
+  status("Getrennt");
+}
+
+async function senden(text) {
+  if (!chBefehl) return;
+  await chBefehl.writeValue(new TextEncoder().encode(text));
+}
+
+function liveAnzeigen(dv) {
+  const [uvi, dosis, typ, anzahl, zeitOk, mv, ausIn] = new TextDecoder().decode(dv).split(";");
+  $("uvi").textContent = Number(uvi).toFixed(1).replace(".", ",");
+  $("dosis").textContent = Math.round(dosis) + " %";
+  $("balken").style.width = Math.min(100, dosis) + "%";
+  if (document.activeElement !== $("typ")) $("typ").value = typ;
+  $("info").textContent = anzahl + " Minuten gespeichert · Sensor " + mv + " mV";
+}
+
+function datenEmpfangen(dv) {
+  if (!empfang) return;
+  if (dv.byteLength === 8) {                       // Steuerpaket "BEGN"/"ENDE" + Anzahl
+    const kennung = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+    if (kennung === "BEGN") empfang.erwartet = dv.getUint32(4, true);
+    if (kennung === "ENDE") empfangFertig();
+    return;
+  }
+  datensaetzeLesen(dv, empfang.werte);
+  status("Empfange " + empfang.werte.length + " von " + (empfang.erwartet ?? "?") + " …");
+}
+
+function empfangFertig() {
+  const { erwartet, werte } = empfang;
+  empfang = null;
+  $("btnHolen").disabled = false;
+  if (werte.length !== erwartet) {
+    status("Übertragung unvollständig (" + werte.length + " von " + erwartet + "). Bitte nochmal holen.", true);
+    return;
+  }
+  messwerte = zeitenErgaenzen(werte);
+  speichern();
+  zeichnen();
+  status(werte.length + " Messwerte übertragen");
+}
+
+async function holen() {
+  empfang = { erwartet: null, werte: [] };
+  $("btnHolen").disabled = true;
+  status("Messwerte anfordern …");
+  try { await senden("G"); } catch (e) { empfang = null; $("btnHolen").disabled = false; status("Fehler: " + e.message, true); }
+}
+
+// ---------- Liste
+function zeichnen() {
+  const tb = $("liste");
+  tb.innerHTML = "";
+  $("btnCsv").disabled = messwerte.length === 0;
+  $("listeInfo").textContent = messwerte.length ? messwerte.length + " Minuten" : "Noch keine Daten";
+  let letzterTag = null;
+  const zeilen = [];
+  for (const m of [...messwerte].reverse()) {          // neueste oben
+    const tag = m.t ? new Date(m.t * 1000).toLocaleDateString("de-AT", { weekday: "short", day: "2-digit", month: "2-digit", year: "numeric" })
+                    : "Ohne Uhrzeit (Sitzung " + m.sitzung + ")";
+    if (tag !== letzterTag) { zeilen.push(`<tr class="tag"><td colspan="4">${tag}</td></tr>`); letzterTag = tag; }
+    const zeit = m.t ? new Date(m.t * 1000).toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" }) : "Min " + m.minute;
+    zeilen.push(`<tr><td>${zeit}</td><td class="z">${komma(m.uvi, 1)}</td><td class="z">${komma(m.uviMax, 1)}</td><td class="z">${Math.round(m.dosis)} %</td></tr>`);
+  }
+  tb.innerHTML = zeilen.join("");
+}
+
+function csv() {
+  const z = ["Datum;Uhrzeit;UV-Index Mittel;UV-Index Max;Dosis %;Hauttyp;Sitzung;Minute"];
+  for (const m of messwerte) {
+    const d = m.t ? new Date(m.t * 1000) : null;
+    z.push([d ? d.toLocaleDateString("de-AT") : "", d ? d.toLocaleTimeString("de-AT") : "",
+            komma(m.uvi, 2), komma(m.uviMax, 2), komma(m.dosis, 1), TYPEN[m.typ] ?? "", m.sitzung, m.minute].join(";"));
+  }
+  const blob = new Blob(["﻿" + z.join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "UV-Warnuhr_" + new Date().toISOString().slice(0, 10) + ".csv";
+  a.click();
+}
+
+// ---------- Hilfen
+function komma(x, n) { return Number(x).toFixed(n).replace(".", ","); }
+function status(t, fehler) { $("status").textContent = t; $("status").className = fehler ? "fehler" : ""; }
+function speichern() { try { localStorage.setItem("uvw-messwerte", JSON.stringify(messwerte)); } catch (e) {} }
+function laden() { try { return JSON.parse(localStorage.getItem("uvw-messwerte")) || []; } catch (e) { return []; } }
+
+// ---------- Knöpfe
+if (!navigator.bluetooth) { $("keinBt").hidden = false; $("btnVerbinden").disabled = true; }
+$("btnVerbinden").onclick = () => (geraet && geraet.gatt.connected) ? geraet.gatt.disconnect() : verbinden();
+$("btnHolen").onclick = holen;
+$("typ").onchange = e => senden("H" + e.target.value);
+$("btnReset").onclick = () => { if (confirm("Dosis auf 0 setzen?")) senden("R"); };
+$("btnLoeschen").onclick = () => { if (confirm("Alle Messwerte auf der Uhr löschen? Die Liste hier am Handy bleibt.")) senden("L"); };
+$("btnCsv").onclick = csv;
+zeichnen();
+</script>
+</body>
+</html>
