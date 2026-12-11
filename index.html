@@ -140,8 +140,8 @@ async function verbinden() {
     $("btnVerbinden").textContent = "Trennen";
     status("Verbunden");
   } catch (e) {
-    if (e.name !== "NotFoundError") status("Fehler: " + e.message, true);
-    else status("Nicht verbunden");
+    if (e.name === "NotFoundError" && /cancel/i.test(e.message)) status("Nicht verbunden");
+    else status("Fehler: " + e.name + " – " + e.message, true);
   }
 }
 
@@ -205,15 +205,15 @@ async function holen() {
 function zeichnen() {
   const tb = $("liste");
   tb.innerHTML = "";
-  $("btnCsv").disabled = messwerte.length === 0;
-  $("listeInfo").textContent = messwerte.length ? messwerte.length + " Minuten" : "Noch keine Daten";
+  const mitZeit = messwerte.filter(m => m.t);           // Minuten ohne Uhrzeit nicht anzeigen
+  $("btnCsv").disabled = mitZeit.length === 0;
+  $("listeInfo").textContent = mitZeit.length ? mitZeit.length + " Minuten" : "Noch keine Daten";
   let letzterTag = null;
   const zeilen = [];
-  for (const m of [...messwerte].reverse()) {          // neueste oben
-    const tag = m.t ? new Date(m.t * 1000).toLocaleDateString("de-AT", { weekday: "short", day: "2-digit", month: "2-digit", year: "numeric" })
-                    : "Ohne Uhrzeit (Sitzung " + m.sitzung + ")";
+  for (const m of [...mitZeit].reverse()) {            // neueste oben
+    const tag = new Date(m.t * 1000).toLocaleDateString("de-AT", { weekday: "short", day: "2-digit", month: "2-digit", year: "numeric" });
     if (tag !== letzterTag) { zeilen.push(`<tr class="tag"><td colspan="4">${tag}</td></tr>`); letzterTag = tag; }
-    const zeit = m.t ? new Date(m.t * 1000).toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" }) : "Min " + m.minute;
+    const zeit = new Date(m.t * 1000).toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" });
     zeilen.push(`<tr><td>${zeit}</td><td class="z">${komma(m.uvi, 1)}</td><td class="z">${komma(m.uviMax, 1)}</td><td class="z">${Math.round(m.dosis)} %</td></tr>`);
   }
   tb.innerHTML = zeilen.join("");
@@ -221,9 +221,9 @@ function zeichnen() {
 
 function csv() {
   const z = ["Datum;Uhrzeit;UV-Index Mittel;UV-Index Max;Dosis %;Hauttyp;Sitzung;Minute"];
-  for (const m of messwerte) {
-    const d = m.t ? new Date(m.t * 1000) : null;
-    z.push([d ? d.toLocaleDateString("de-AT") : "", d ? d.toLocaleTimeString("de-AT") : "",
+  for (const m of messwerte.filter(m => m.t)) {
+    const d = new Date(m.t * 1000);
+    z.push([d.toLocaleDateString("de-AT"), d.toLocaleTimeString("de-AT"),
             komma(m.uvi, 2), komma(m.uviMax, 2), komma(m.dosis, 1), TYPEN[m.typ] ?? "", m.sitzung, m.minute].join(";"));
   }
   const blob = new Blob(["﻿" + z.join("\r\n")], { type: "text/csv;charset=utf-8" });
