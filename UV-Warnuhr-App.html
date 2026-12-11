@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UV-Warnuhr</title>
+<style>
+  body {
+    font-family: Arial, sans-serif;
+    background-color: #f4f5f7;
+    color: #222;
+    margin: 0;
+    padding: 16px;
+  }
+  .karte {
+    background-color: white;
+    border: 1px solid #ddd;
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  button {
+    width: 100%;
+    padding: 12px;
+    margin-top: 8px;
+    font-size: 16px;
+    border: none;
+    border-radius: 8px;
+    background-color: #1f5fbf;
+    color: white;
+  }
+  button.grau {
+    background-color: white;
+    color: #555;
+    border: 1px solid #ccc;
+  }
+  select {
+    width: 100%;
+    padding: 10px;
+    font-size: 16px;
+  }
+  .gross {
+    font-size: 32px;
+    font-weight: bold;
+  }
+  .klein {
+    font-size: 13px;
+    color: #666;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 4px;
+    border-bottom: 1px solid #eee;
+  }
+  .tag {
+    background-color: #f4f5f7;
+    font-weight: bold;
+  }
+</style>
+</head>
+<body>
+
+<h2>UV-Warnuhr</h2>
+
+<div class="karte">
+  <button id="knopfVerbinden" onclick="verbindenOderTrennen()">Mit der Uhr verbinden</button>
+  <p id="status" class="klein">Nicht verbunden</p>
+</div>
+
+<div class="karte" id="liveBereich" style="display: none;">
+  <p class="klein">UV-Index</p>
+  <p class="gross" id="uvWert">-</p>
+  <p class="klein">Dosis (Prozent der Sonnenbrand-Grenze)</p>
+  <p class="gross" id="dosisWert">-</p>
+
+  <p class="klein">Hauttyp</p>
+  <select id="hauttyp" onchange="hauttypGeaendert()">
+    <option value="0">I - sehr hell, immer Sonnenbrand</option>
+    <option value="1">II - hell, oft Sonnenbrand</option>
+    <option value="2">III - mittel, selten Sonnenbrand</option>
+    <option value="3">IV - braun, kaum Sonnenbrand</option>
+  </select>
+
+  <button onclick="messwerteHolen()">Messwerte holen</button>
+  <button class="grau" onclick="dosisZuruecksetzen()">Dosis auf 0</button>
+  <button class="grau" onclick="speicherLeeren()">Speicher auf der Uhr leeren</button>
+</div>
+
+<div class="karte">
+  <b>Messwerte</b>
+  <p class="klein" id="anzahl">Noch keine Daten</p>
+  <button class="grau" onclick="csvSpeichern()">Als CSV speichern (Excel)</button>
+  <table>
+    <tr>
+      <th>Uhrzeit</th>
+      <th>UV Durchschnitt</th>
+      <th>UV Max</th>
+      <th>Dosis</th>
+    </tr>
+    <tbody id="liste"></tbody>
+  </table>
+</div>
+
+<script>
+// Bluetooth-Nummern (muessen gleich sein wie im ESP32-Programm)
+var DIENST_UUID = "4a5c0001-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+var LIVE_UUID   = "4a5c0002-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+var BEFEHL_UUID = "4a5c0003-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+var DATEN_UUID  = "4a5c0004-6f2b-4c1e-9b7a-2d3e8f1a0c11";
+
+var geraet = null;
+var befehlKanal = null;
+var puffer = "";          // hier werden die Stuecke vom ESP32 zusammengesetzt
+var neueWerte = [];       // Werte, die gerade ankommen
+var messwerte = [];       // jeder Messwert: [Zeit, UV Durchschnitt, UV Max, Dosis]
+
+// Werte vom letzten Mal aus dem Handy-Speicher laden
+var gespeichert = localStorage.getItem("uv-messwerte");
+if (gespeichert != null) {
+  messwerte = JSON.parse(gespeichert);
+}
+listeAnzeigen();
+
+if (!navigator.bluetooth) {
+  zeigeStatus("Dieser Browser kann kein Bluetooth. Bitte Chrome verwenden (iPhone: App Bluefy).");
+}
+
+
+// ---------------- Verbinden ----------------
+async function verbindenOderTrennen() {
+  if (geraet != null && geraet.gatt.connected) {
+    geraet.gatt.disconnect();
+    return;
+  }
+
+  try {
+    zeigeStatus("Uhr suchen ...");
+    geraet = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "UV-Warnuhr" }],
+      optionalServices: [DIENST_UUID]
+    });
+    geraet.addEventListener("gattserverdisconnected", getrennt);
+
+    zeigeStatus("Verbinden ...");
+    var server = await geraet.gatt.connect();
+    var dienst = await server.getPrimaryService(DIENST_UUID);
+
+    befehlKanal = await dienst.getCharacteristic(BEFEHL_UUID);
+
+    var liveKanal = await dienst.getCharacteristic(LIVE_UUID);
+    liveKanal.addEventListener("characteristicvaluechanged", liveWerteAngekommen);
+    await liveKanal.startNotifications();
+
+    var datenKanal = await dienst.getCharacteristic(DATEN_UUID);
+    datenKanal.addEventListener("characteristicvaluechanged", datenAngekommen);
+    await datenKanal.startNotifications();
+
+    // Uhrzeit vom Handy an die Uhr schicken (Sekunden seit 1970)
+    var sekunden = Math.floor(Date.now() / 1000);
+    await sendeBefehl("T" + sekunden);
+
+    document.getElementById("liveBereich").style.display = "block";
+    document.getElementById("knopfVerbinden").innerText = "Trennen";
+    zeigeStatus("Verbunden");
+  } catch (fehler) {
+    zeigeStatus("Fehler: " + fehler.message);
+  }
+}
+
+function getrennt() {
+  befehlKanal = null;
+  document.getElementById("liveBereich").style.display = "none";
+  document.getElementById("knopfVerbinden").innerText = "Mit der Uhr verbinden";
+  zeigeStatus("Getrennt");
+}
+
+async function sendeBefehl(text) {
+  if (befehlKanal == null) {
+    return;
+  }
+  var bytes = new TextEncoder().encode(text);
+  await befehlKanal.writeValue(bytes);
+}
+
+
+// ---------------- Live-Werte (jede Sekunde) ----------------
+function liveWerteAngekommen(event) {
+  // z. B. "2.3;45;1" = UV-Index;Dosis in %;Hauttyp
+  var text = new TextDecoder().decode(event.target.value);
+  var teile = text.split(";");
+  document.getElementById("uvWert").innerText = teile[0].replace(".", ",");
+  document.getElementById("dosisWert").innerText = teile[1] + " %";
+  document.getElementById("hauttyp").value = teile[2];
+}
+
+
+// ---------------- Gespeicherte Messwerte holen ----------------
+function messwerteHolen() {
+  zeigeStatus("Messwerte anfordern ...");
+  sendeBefehl("G");
+}
+
+function datenAngekommen(event) {
+  // Der ESP32 schickt Stuecke mit hoechstens 20 Zeichen. Jede Zeile endet mit "\n".
+  var stueck = new TextDecoder().decode(event.target.value);
+  puffer = puffer + stueck;
+
+  var stelle = puffer.indexOf("\n");
+  while (stelle >= 0) {
+    var zeile = puffer.substring(0, stelle);
+    puffer = puffer.substring(stelle + 1);
+    zeileVerarbeiten(zeile);
+    stelle = puffer.indexOf("\n");
+  }
+}
+
+function zeileVerarbeiten(zeile) {
+  if (zeile == "START") {
+    neueWerte = [];
+    zeigeStatus("Empfange Messwerte ...");
+  } else if (zeile == "ENDE") {
+    messwerte = neueWerte;
+    localStorage.setItem("uv-messwerte", JSON.stringify(messwerte));
+    listeAnzeigen();
+    zeigeStatus(messwerte.length + " Messwerte uebertragen");
+  } else {
+    // z. B. "1765440000;2.3;3.1;45" = Zeit;UV Durchschnitt;UV Max;Dosis
+    var teile = zeile.split(";");
+    if (teile.length == 4) {
+      var wert = [Number(teile[0]), Number(teile[1]), Number(teile[2]), Number(teile[3])];
+      neueWerte.push(wert);
+      zeigeStatus("Empfange Messwerte ... " + neueWerte.length);
+    }
+  }
+}
+
+
+// ---------------- Liste anzeigen ----------------
+function listeAnzeigen() {
+  var html = "";
+  var letzterTag = "";
+
+  // von hinten nach vorne, damit die neuesten Werte oben stehen
+  for (var i = messwerte.length - 1; i >= 0; i--) {
+    var wert = messwerte[i];
+    var datum = new Date(wert[0] * 1000);
+
+    var tag = datum.toLocaleDateString("de-AT");
+    if (tag != letzterTag) {
+      html = html + "<tr class='tag'><td colspan='4'>" + tag + "</td></tr>";
+      letzterTag = tag;
+    }
+
+    var uhrzeit = datum.toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" });
+    html = html + "<tr>";
+    html = html + "<td>" + uhrzeit + "</td>";
+    html = html + "<td>" + mitKomma(wert[1]) + "</td>";
+    html = html + "<td>" + mitKomma(wert[2]) + "</td>";
+    html = html + "<td>" + wert[3] + " %</td>";
+    html = html + "</tr>";
+  }
+
+  document.getElementById("liste").innerHTML = html;
+
+  if (messwerte.length == 0) {
+    document.getElementById("anzahl").innerText = "Noch keine Daten";
+  } else {
+    document.getElementById("anzahl").innerText = messwerte.length + " Minuten";
+  }
+}
+
+
+// ---------------- CSV fuer Excel ----------------
+function csvSpeichern() {
+  var text = "Datum;Uhrzeit;UV Durchschnitt;UV Max;Dosis %\r\n";
+  for (var i = 0; i < messwerte.length; i++) {
+    var wert = messwerte[i];
+    var datum = new Date(wert[0] * 1000);
+    text = text + datum.toLocaleDateString("de-AT") + ";";
+    text = text + datum.toLocaleTimeString("de-AT") + ";";
+    text = text + mitKomma(wert[1]) + ";";
+    text = text + mitKomma(wert[2]) + ";";
+    text = text + wert[3] + "\r\n";
+  }
+
+  // Datei herunterladen
+  var datei = new Blob(["﻿" + text], { type: "text/csv" });
+  var link = document.createElement("a");
+  link.href = URL.createObjectURL(datei);
+  link.download = "UV-Warnuhr.csv";
+  link.click();
+}
+
+
+// ---------------- Knoepfe ----------------
+function hauttypGeaendert() {
+  var typ = document.getElementById("hauttyp").value;
+  sendeBefehl("H" + typ);
+}
+
+function dosisZuruecksetzen() {
+  if (confirm("Dosis auf 0 setzen?")) {
+    sendeBefehl("R");
+  }
+}
+
+function speicherLeeren() {
+  if (confirm("Alle Messwerte auf der Uhr loeschen? Die Liste am Handy bleibt.")) {
+    sendeBefehl("L");
+  }
+}
+
+
+// ---------------- Hilfsfunktionen ----------------
+function zeigeStatus(text) {
+  document.getElementById("status").innerText = text;
+}
+
+function mitKomma(zahl) {
+  return String(zahl).replace(".", ",");
+}
+</script>
+
+</body>
+</html>
